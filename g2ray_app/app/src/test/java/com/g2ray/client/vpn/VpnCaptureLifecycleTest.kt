@@ -181,14 +181,14 @@ class VpnCaptureLifecycleTest {
             val generation = field(service, "underlyingNetworkGeneration") as AtomicLong
             val before = generation.get()
             val beforeSockets = SocketProtector.underlyingNetworkGeneration()
-            fun link(resolver: String) = LinkProperties().apply {
+            fun link(vararg resolvers: String) = LinkProperties().apply {
                 interfaceName = "test0"
-                setDnsServers(listOf(InetAddress.getByName(resolver)))
+                setDnsServers(resolvers.map(InetAddress::getByName))
             }
 
-            callback.onLinkPropertiesChanged(selected, link("192.0.2.1"))
+            callback.onLinkPropertiesChanged(selected, link("192.0.2.1", "192.0.2.2"))
             callback.onLinkPropertiesChanged(other, link("192.0.2.2"))
-            callback.onLinkPropertiesChanged(selected, link("192.0.2.1"))
+            callback.onLinkPropertiesChanged(selected, link("192.0.2.2", "192.0.2.1"))
             assertEquals(before, generation.get())
             assertEquals(beforeSockets, SocketProtector.underlyingNetworkGeneration())
 

@@ -65,6 +65,19 @@ class GitHubCodespacesApiTest {
     }
 
     @Test
+    fun datedRetryAfterOnStatusServerFailureIsPreservedWithoutPolling() = runTest {
+        val api = FakeGitHubApi(ArrayDeque(listOf(error(503, "Try later", mapOf(
+            "Retry-After" to "Tue, 01 Jan 2030 00:01:30 GMT"
+        )))))
+        val result = GitHubCodespaceCoordinator(api, nowMs = { 0L }, nowEpochMs = { 1_893_456_000_500L })
+            .ensureAvailable("demo", "token") as GitHubCodespaceOutcome.Failed
+        assertTrue(result.retryAllowed)
+        assertEquals(89_500L, result.retryAfterMs)
+        assertEquals(1, api.getCalls)
+        assertEquals(0, api.startCalls)
+    }
+
+    @Test
     fun retryAfterOnStartServerFailureIsNotBypassedByInternalPolling() = runTest {
         val api = FakeGitHubApi(
             ArrayDeque(listOf(Response.success(GitHubCodespaceResponse(state = "Shutdown")))),

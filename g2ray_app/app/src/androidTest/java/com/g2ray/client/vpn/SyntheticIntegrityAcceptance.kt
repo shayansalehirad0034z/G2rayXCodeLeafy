@@ -11,6 +11,7 @@ import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
+import okio.BufferedSource
 import org.json.JSONObject
 import org.junit.Assert.*
 import java.io.File
@@ -161,6 +162,29 @@ internal fun verifySyntheticEventStream(context: Context, client: OkHttpClient, 
     }
 }
 
+internal class EventStreamBodyReader(private val source: BufferedSource, private val budget: Long) {
+    var bytesConsumed = 0L
+        private set
+
+    fun readLine(): String {
+        val remaining = budget - bytesConsumed
+        require(remaining > 0L) { "Public SSE body byte budget exhausted" }
+        val newline = source.indexOf('\n'.code.toByte(), 0L, minOf(remaining, MAX_LINE_BYTES + 2L))
+        require(newline >= 0L) { "No complete SSE line within the line or body byte limit" }
+        val delimiterBytes = if (newline > 0L && source.buffer[newline - 1L] == '\r'.code.toByte()) 2L else 1L
+        val lineBytes = newline + 1L - delimiterBytes
+        require(lineBytes <= MAX_LINE_BYTES) { "Public SSE line exceeded the byte limit" }
+        val line = source.readUtf8(lineBytes)
+        source.skip(delimiterBytes)
+        bytesConsumed += newline + 1L
+        return line
+    }
+
+    private companion object {
+        const val MAX_LINE_BYTES = 32_768L
+    }
+}
+
 /** Check one real, continuous SSE connection without deploying a public test port. */
 internal fun verifyPublicEventStream(context: Context, client: OkHttpClient, record: (String) -> Unit) {
     val endpoint = "https://stream.wikimedia.org/v2/stream/recentchange".toHttpUrl()
@@ -176,17 +200,14 @@ internal fun verifyPublicEventStream(context: Context, client: OkHttpClient, rec
         assertEquals(200, response.code)
         val body = requireNotNull(response.body)
         assertEquals("text/event-stream", body.contentType()?.let { "${it.type}/${it.subtype}" })
-        val source = body.source()
-        var bytes = 0L
+        val reader = EventStreamBodyReader(body.source(), 8L * 1024 * 1024)
         var completeEvents = 0
         var firstEvent = -1L
         var lastEvent = -1L
         var maxEventGap = 0L
         var hasData = false
         do {
-            val line = source.readUtf8LineStrict(32_768L)
-            bytes += line.toByteArray(Charsets.UTF_8).size + 1
-            require(bytes <= 8L * 1024 * 1024) { "Public SSE exceeded the 8 MiB data budget" }
+            val line = reader.readLine()
             if (line.startsWith("data:") && line.substring(5).isNotBlank()) hasData = true
             if (line.isEmpty() && hasData) {
                 val now = SystemClock.elapsedRealtime() - started
@@ -199,7 +220,7 @@ internal fun verifyPublicEventStream(context: Context, client: OkHttpClient, rec
         } while (firstEvent < 0L || lastEvent - firstEvent < 120_000L)
         assertTrue("No prompt complete event", firstEvent in 1L..15_000L)
         assertTrue("Too few events to establish sustained delivery", completeEvents >= 20)
-        record("event=public_sse_complete events=$completeEvents bytes=$bytes first_ms=$firstEvent " +
+        record("event=public_sse_complete events=$completeEvents bytes=${reader.bytesConsumed} first_ms=$firstEvent " +
             "stream_ms=${lastEvent - firstEvent} max_event_gap_ms=$maxEventGap protocol=${response.protocol}")
     }
 }

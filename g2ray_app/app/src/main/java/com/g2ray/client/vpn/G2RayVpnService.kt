@@ -181,13 +181,13 @@ class G2RayVpnService : VpnService() {
         val interfaceName: String?,
         val addresses: Set<Pair<java.net.InetAddress, Int>>,
         val defaultRoutes: Set<RouteInfo>,
-        val dnsServers: List<java.net.InetAddress>
+        val dnsServers: Set<java.net.InetAddress>
     ) {
         constructor(link: LinkProperties) : this(
             link.interfaceName,
             link.linkAddresses.map { it.address to it.prefixLength }.toSet(),
             link.routes.filter { it.isDefaultRoute }.toSet(),
-            link.dnsServers.toList()
+            link.dnsServers.toSet()
         )
     }
     @Volatile
@@ -2177,7 +2177,13 @@ class G2RayVpnService : VpnService() {
                 liveRouteProfilesFor(profile),
                 maxProfiles = if (seamlessFailoverEnabled) MAX_LIVE_ROUTE_PROFILES else 1
             ) { address ->
-                interruptibleDnsLookup { SocketProtector.resolveTunnelEndpoints(address, MAX_LIVE_ROUTE_PROFILES) }
+                interruptibleDnsLookup {
+                    SocketProtector.resolveTunnelEndpoints(
+                        address,
+                        maxCandidates = if (seamlessFailoverEnabled) MAX_LIVE_ROUTE_PROFILES else 1,
+                        includeIpv6Alternative = !ipv4Only
+                    )
+                }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled

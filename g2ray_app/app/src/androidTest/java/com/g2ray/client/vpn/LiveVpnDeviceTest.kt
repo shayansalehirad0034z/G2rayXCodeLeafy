@@ -56,7 +56,7 @@ import java.net.InetSocketAddress
 import java.net.PortUnreachableException
 import java.net.Socket
 import java.net.SocketTimeoutException
-import java.nio.ByteBuffer
+import org.minidns.dnsmessage.DnsMessage
 import java.util.Collections
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -488,28 +488,17 @@ class LiveVpnDeviceTest {
 
     private fun verifyUdpDnsCapture(timeoutMs: Int) {
         val id = kotlin.random.Random.nextInt(0x10000)
-        val query = ByteBuffer.allocate(64)
-        query.putShort(id.toShort()).putShort(0x0100).putShort(1)
-            .putShort(0).putShort(0).putShort(0)
-        for (label in listOf("example", "com")) {
-            val bytes = label.toByteArray(Charsets.US_ASCII)
-            query.put(bytes.size.toByte()).put(bytes)
-        }
-        query.put(0).putShort(1).putShort(1)
+        val query = DnsMessage.builder().setQuestion(egressDnsQuestion).setId(id)
+            .setRecursionDesired(true).build().toArray()
         DatagramSocket().use { socket ->
             // TEST-NET-1 has no public DNS service. A valid answer must be intercepted.
             socket.connect(InetSocketAddress("192.0.2.1", 53))
             socket.soTimeout = timeoutMs
-            socket.send(DatagramPacket(query.array(), query.position()))
+            socket.send(DatagramPacket(query, query.size))
             val reply = DatagramPacket(ByteArray(512), 512)
             socket.receive(reply)
-            assertTrue("DNS reply was shorter than its header", reply.length >= 12)
-            val header = ByteBuffer.wrap(reply.data, reply.offset, reply.length)
-            assertEquals("DNS reply transaction ID differs", id, header.getShort().toInt() and 0xffff)
-            assertEquals("DNS response was not a successful untruncated reply", 0x8000,
-                header.getShort().toInt() and 0x820f)
-            assertEquals("DNS response did not include the question", 1, header.getShort().toInt())
-            assertTrue("DNS response omitted its answer", (header.getShort().toInt() and 0xffff) > 0)
+            val packet = reply.data.copyOfRange(reply.offset, reply.offset + reply.length)
+            assertTrue("DNS capture requires a complete matching IPv4 answer", answersEgressQuery(packet, id))
         }
     }
 

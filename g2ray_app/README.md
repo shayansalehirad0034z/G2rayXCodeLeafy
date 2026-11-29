@@ -159,7 +159,10 @@ to the next connection:
 - **IPv4-only compatibility** is off by default. It removes IPv6 consistently
   from Android's VPN interface, Xray's native TUN, and HEV. Android then blocks
   IPv6 instead of letting it bypass the VPN. Use it only when a network or app
-  repeatedly stalls on an unusable IPv6 path.
+  repeatedly stalls on an unusable IPv6 path. With dual-stack capture and
+  seamless failover, the client can keep one IPv6 alternate for the tunnel
+  hostname if the selected physical network returns one and a runtime slot is
+  free. IPv4 stays first. This does not change destination DNS or server egress.
 - **DPI compatibility (experimental)** is off by default. It fragments the TLS
   startup writes and uses native Go TLS to help routes blocked by SNI/DPI. It is
   a reachability fallback, not a speed mode, and may slightly increase connection
