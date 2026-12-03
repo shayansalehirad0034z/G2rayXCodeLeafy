@@ -2346,17 +2346,39 @@ reset_waker_metadata() {
 }
 
 print_codespace_idle_timeout_check() {
-    local minutes
+    local status fields minutes state last_used last_used_epoch now remaining
     if [[ "$G2RAY_CODESPACES_HOST" != 1 ]] || ! valid_codespace_name "$CODESPACE_NAME" ||
-        ! minutes=$(run_gh codespace view -c "$CODESPACE_NAME" --json idleTimeoutMinutes --jq '.idleTimeoutMinutes // empty' 2>/dev/null) ||
-        [[ ! "$minutes" =~ ^[1-9][0-9]{0,2}$ ]]; then
+        ! status=$(run_gh codespace view -c "$CODESPACE_NAME" --json name,state,idleTimeoutMinutes,lastUsedAt 2>/dev/null) ||
+        ! fields=$(jq -er --arg name "$CODESPACE_NAME" '
+            select(.name == $name and (.idleTimeoutMinutes | type == "number"))
+            | [.idleTimeoutMinutes, (.state // "-"), (.lastUsedAt // "-")] | @tsv
+        ' <<< "$status" 2>/dev/null) ||
+        ! IFS=$'\t' read -r minutes state last_used <<< "$fields" ||
+        [[ ! "$minutes" =~ ^[1-9][0-9]{0,2}$ ]] || (( minutes < 5 || minutes > 240 )); then
         printf '\n  Effective idle timeout: unverified. Check this Codespace in GitHub.\n'
-    elif [[ "$minutes" == "$G2RAY_SETUP_IDLE_MINUTES" ]]; then
+        return 0
+    fi
+    if [[ "$minutes" == "$G2RAY_SETUP_IDLE_MINUTES" ]]; then
         printf '\n  Effective idle timeout: %s minutes (matches checklist).\n' "$minutes"
     else
         printf '\n  Effective idle timeout: %s minutes (expected %s).\n' "$minutes" "$G2RAY_SETUP_IDLE_MINUTES"
         printf '  Check the creation settings or owner policy. Saving a new default will not change this workspace.\n'
     fi
+
+    if [[ "$state" != Available && "$state" != Running ]] ||
+        [[ ! "$last_used" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$ ]] ||
+        ! last_used_epoch=$(date --date="$last_used" +%s 2>/dev/null) ||
+        ! now=$(date +%s) || (( last_used_epoch <= 0 || last_used_epoch > now )); then
+        printf '  Idle-stop estimate: unavailable for the current GitHub state.\n'
+        return 0
+    fi
+    remaining=$(( last_used_epoch + minutes * 60 - now ))
+    if (( remaining > 0 )); then
+        printf '  Idle-stop estimate: about %s minutes remaining (from GitHub last-used time).\n' "$(( (remaining + 59) / 60 ))"
+    else
+        printf '  Idle-stop estimate: time reached, but GitHub still reports this Codespace running.\n'
+    fi
+    printf '  Activity can move the actual stop time. This check is read-only.\n'
 }
 
 show_recovery_waker() {

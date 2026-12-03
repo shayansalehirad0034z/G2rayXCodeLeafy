@@ -4,9 +4,11 @@ import com.squareup.moshi.JsonDataException
 
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import retrofit2.Response
 import retrofit2.Retrofit
@@ -105,7 +107,10 @@ data class GitHubCodespaceProgress(
 )
 
 sealed interface GitHubCodespaceOutcome {
-    data class Ready(val response: GitHubCodespaceResponse) : GitHubCodespaceOutcome
+    data class Ready(
+        val response: GitHubCodespaceResponse,
+        val alreadyAvailable: Boolean = false
+    ) : GitHubCodespaceOutcome
 
     data class Failed(
         val message: String,
@@ -130,12 +135,27 @@ class GitHubCodespaceCoordinator(
         .build()
         .adapter(GitHubErrorResponse::class.java)
 
+    /** One optional read of the effective idle setting, off the startup path. */
+    internal suspend fun readIdleStatus(codespaceName: String, token: String): GitHubCodespaceResponse? =
+        withTimeoutOrNull(IDLE_STATUS_TIMEOUT_MS) {
+            try {
+                val response = apiService.getCodespace(codespaceName, "Bearer ${token.trim()}")
+                response.body().takeIf { response.isSuccessful }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
+                null
+            }
+        }
+
     suspend fun ensureAvailable(
         codespaceName: String,
         token: String,
         maxWaitMs: Long = 3 * 60 * 1000L,
         maxAttempts: Int = 60,
         reconcileUncertainWorkerWake: Boolean = false,
+        prioritizeIdleWake: Boolean = false,
         onProgress: (GitHubCodespaceProgress) -> Unit = {}
     ): GitHubCodespaceOutcome {
         val normalizedName = codespaceName.trim()
@@ -175,8 +195,15 @@ class GitHubCodespaceCoordinator(
                 )
             )
 
+            val idlePreflight = prioritizeIdleWake && attempts == 1
             val statusResponse = try {
-                apiService.getCodespace(normalizedName, authorization)
+                if (idlePreflight) {
+                    withTimeoutOrNull(IDLE_STATUS_TIMEOUT_MS) {
+                        apiService.getCodespace(normalizedName, authorization)
+                    } ?: return GitHubCodespaceOutcome.TimedOut("GitHub did not confirm the Codespace status promptly.")
+                } else {
+                    apiService.getCodespace(normalizedName, authorization)
+                }
             } catch (_: JsonDataException) {
                 return GitHubCodespaceOutcome.Failed(
                     "GitHub returned an invalid Codespace status.",
@@ -194,7 +221,7 @@ class GitHubCodespaceCoordinator(
                 firstRegularPollAtMs = null
                 if (statusResponse.code() in 500..599) {
                     consecutiveServerErrors++
-                    if (consecutiveServerErrors >= 3 || statusResponse.headers()["Retry-After"] != null) {
+                    if (idlePreflight || consecutiveServerErrors >= 3 || statusResponse.headers()["Retry-After"] != null) {
                         return failureFrom(statusResponse, controlPlaneUnavailable = true)
                     }
                     sleepBeforePoll((consecutiveServerErrors * 1_000L).coerceAtMost(3_000L))
@@ -205,7 +232,9 @@ class GitHubCodespaceCoordinator(
             consecutiveServerErrors = 0
 
             val codespace = statusResponse.body()
-            if (codespace == null || !identifiesCodespace(codespace, normalizedName)) {
+            if (codespace == null || !identifiesCodespace(codespace, normalizedName) ||
+                (prioritizeIdleWake && codespace.name != normalizedName)
+            ) {
                 return GitHubCodespaceOutcome.Failed(
                     "GitHub status did not identify the requested Codespace state.",
                     controlPlaneUnavailable = true
@@ -217,10 +246,10 @@ class GitHubCodespaceCoordinator(
             ) uncertainStoppedChecks = 0
             when (state) {
                 "available" -> if (codespace.pending_operation != true) {
-                    return GitHubCodespaceOutcome.Ready(codespace)
+                    return GitHubCodespaceOutcome.Ready(codespace, alreadyAvailable = attempts == 1)
                 }
                 "running" -> if (codespace.pending_operation != true) {
-                    return GitHubCodespaceOutcome.Ready(codespace)
+                    return GitHubCodespaceOutcome.Ready(codespace, alreadyAvailable = attempts == 1)
                 }
                 "deleted", "archived", "failed" -> {
                     return GitHubCodespaceOutcome.Failed(
@@ -383,6 +412,7 @@ class GitHubCodespaceCoordinator(
     }
 
     private companion object {
+        const val IDLE_STATUS_TIMEOUT_MS = 3_000L
         const val FIRST_CONFIRMED_START_POLL_MS = 1_000L
         const val POLL_INTERVAL_MS = 3_000L
     }

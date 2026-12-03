@@ -192,6 +192,20 @@ no new mandatory opt-in argument is needed for an explicit reopen request.
 A provider's Default idle timeout should be respected, not defeated by
 synthetic traffic. Recovery cannot restore a suspended GitHub account.
 
+**Idle-timeout recovery.** In the Codespace panel, open **Recovery / Waker
+Setup > Setup Checklist** to read the effective timeout and an approximate
+time remaining. This is based on GitHub's last-used timestamp, not a
+guarantee of when the host will stop. The panel does not poll GitHub.
+
+Android can read the same metadata for a matching profile using Direct GitHub
+wake. If the existing health checks confirm a route failure within five minutes
+of the estimate, it checks GitHub first once for that window. It only sends a
+start request if GitHub reports a stopped Codespace with no pending operation.
+If the host is still running or the attempt does not restore connectivity,
+normal local recovery and route fallback continue. The metadata read does not
+delay startup; no alarm, periodic wake request, or synthetic activity is added.
+Missing or unusable timing data keeps the existing recovery order.
+
 ## Private Local Exports
 
 This project intentionally does not publish a raw GitHub subscription URL.

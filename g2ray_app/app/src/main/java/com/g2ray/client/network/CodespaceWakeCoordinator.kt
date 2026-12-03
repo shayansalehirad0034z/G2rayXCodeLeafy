@@ -41,7 +41,8 @@ sealed interface CodespaceWakeOutcome {
         val backend: WakeControlBackend,
         val routeReady: Boolean,
         val workerResponse: WorkerWakeResponse? = null,
-        val githubResponse: GitHubCodespaceResponse? = null
+        val githubResponse: GitHubCodespaceResponse? = null,
+        val githubAlreadyAvailable: Boolean = false
     ) : CodespaceWakeOutcome
 
     data class Failed(
@@ -98,7 +99,8 @@ internal data class GitHubWakeInvocation(
     val codespaceName: String,
     val token: String,
     val maxWaitMs: Long,
-    val reconcileUncertainWorkerWake: Boolean = false
+    val reconcileUncertainWorkerWake: Boolean = false,
+    val prioritizeIdleWake: Boolean = false
 )
 
 class CodespaceWakeCoordinator internal constructor(
@@ -133,6 +135,7 @@ class CodespaceWakeCoordinator internal constructor(
                 token = request.token,
                 maxWaitMs = request.maxWaitMs,
                 reconcileUncertainWorkerWake = request.reconcileUncertainWorkerWake,
+                prioritizeIdleWake = request.prioritizeIdleWake,
                 onProgress = progress
             )
         }
@@ -141,6 +144,7 @@ class CodespaceWakeCoordinator internal constructor(
     suspend fun ensureReady(
         request: CodespaceWakeRequest,
         maxWaitMs: Long = 3 * 60 * 1000L,
+        prioritizeIdleWake: Boolean = false,
         onProgress: (CodespaceWakeProgress) -> Unit = {}
     ): CodespaceWakeOutcome {
         var activeBackend = WakeBackendSelector.order(
@@ -148,7 +152,7 @@ class CodespaceWakeCoordinator internal constructor(
         ).firstOrNull() ?: WakeControlBackend.WORKER
         val retryCooldown = WakeRetryCooldown(nowMs)
         return withTimeoutOrNull(maxWaitMs.coerceAtLeast(1L)) {
-            ensureReadyWithinDeadline(request, maxWaitMs, retryCooldown) { progress ->
+            ensureReadyWithinDeadline(request, maxWaitMs, retryCooldown, prioritizeIdleWake) { progress ->
                 activeBackend = progress.backend
                 onProgress(progress)
             }
@@ -159,6 +163,7 @@ class CodespaceWakeCoordinator internal constructor(
         request: CodespaceWakeRequest,
         maxWaitMs: Long,
         retryCooldown: WakeRetryCooldown,
+        prioritizeIdleWake: Boolean,
         onProgress: (CodespaceWakeProgress) -> Unit
     ): CodespaceWakeOutcome {
         val order = WakeBackendSelector.order(
@@ -250,7 +255,8 @@ class CodespaceWakeCoordinator internal constructor(
                             codespaceName = request.githubCodespaceName,
                             token = request.githubToken.orEmpty(),
                             maxWaitMs = maxWaitMs,
-                            reconcileUncertainWorkerWake = reconcileUncertainWorkerWake
+                            reconcileUncertainWorkerWake = reconcileUncertainWorkerWake,
+                            prioritizeIdleWake = prioritizeIdleWake
                         )
                     ) { progress ->
                         retryCooldown.record(progress.retryAfterMs)
@@ -272,7 +278,8 @@ class CodespaceWakeCoordinator internal constructor(
                         is GitHubCodespaceOutcome.Ready -> CodespaceWakeOutcome.Ready(
                             backend = backend,
                             routeReady = false,
-                            githubResponse = outcome.response
+                            githubResponse = outcome.response,
+                            githubAlreadyAvailable = outcome.alreadyAvailable
                         )
                         is GitHubCodespaceOutcome.TimedOut -> CodespaceWakeOutcome.TimedOut(
                             message = outcome.message,

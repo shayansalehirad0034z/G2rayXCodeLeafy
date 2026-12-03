@@ -256,6 +256,7 @@ class G2RayVpnService : VpnService() {
     private val codespaceWakeCoordinator by lazy {
         CodespaceWakeCoordinator(workerCoordinator, githubCoordinator)
     }
+    private val codespaceIdleWakeTimer = CodespaceIdleWakeTimer()
     private var speedSampler: TrafficSpeedSampler? = null
     private var requestedEngineMode = VpnEngineMode.Auto
     private var fastDnsEnabled = false
@@ -316,6 +317,8 @@ class G2RayVpnService : VpnService() {
         private const val PRE_WAKE_ALTERNATIVE_ATTEMPTS = 1
         private const val MAX_BACKUP_ROUTE_CANDIDATES = 6
         private const val WORKER_ROUTE_RECOVERY_TIMEOUT_MS = 3 * 60 * 1000L
+        private const val IDLE_PRIORITY_WAKE_TIMEOUT_MS = 45_000L
+        private const val IDLE_PRIORITY_ROUTE_CHECK_MS = 5_000L
         private const val DIRECT_ROUTE_SETTLE_TIMEOUT_MS = 2 * 60 * 1000L
         private const val DIRECT_ROUTE_PROBE_INTERVAL_MS = 3_000L
         private const val SESSION_PROFILE_HEALTH_MAX_AGE_MS = 15 * 60 * 1000L
@@ -1993,6 +1996,9 @@ class G2RayVpnService : VpnService() {
                         }
                         if (route.success) {
                             routeFailureCount = 0
+                            if (codespaceIdleWakeTimer.needsRefresh(SystemClock.elapsedRealtime())) {
+                                observeCodespaceIdleTime()
+                            }
                         } else {
                             routeFailureCount++
                             if (
@@ -2093,6 +2099,7 @@ class G2RayVpnService : VpnService() {
         )
         startTrafficUpdates()
         startCoreHealthMonitor()
+        observeCodespaceIdleTime()
         return true
     }
 
@@ -2390,7 +2397,9 @@ class G2RayVpnService : VpnService() {
     private data class WakeRecoveryConfig(
         val request: CodespaceWakeRequest,
         val workerApiKeyId: String?,
-        val githubApiKeyId: String?
+        val githubApiKeyId: String?,
+        val accountId: String,
+        val accountEnabled: Boolean
     )
 
     private fun activeWakeRecoveryConfig(accountId: String? = activeAccountId): WakeRecoveryConfig? {
@@ -2428,8 +2437,92 @@ class G2RayVpnService : VpnService() {
         return WakeRecoveryConfig(
             request = request,
             workerApiKeyId = workerKey?.id,
-            githubApiKeyId = githubKey?.id
+            githubApiKeyId = githubKey?.id,
+            accountId = account.id,
+            accountEnabled = account.enabled
         )
+    }
+
+    private fun idleWakeTarget(
+        profile: G2RayProfile,
+        lifecycleToken: Long,
+        wake: WakeRecoveryConfig
+    ): IdleWakeTarget? {
+        val request = wake.request
+        val codespaceName = request.githubCodespaceName.trim()
+        if (wake.accountId != activeAccountId || !wake.accountEnabled ||
+            !CodespaceProfileIdentity.matches(profile, codespaceName) ||
+            WakeBackendSelector.order(request.mode, request.workerConfigured, request.githubDirectConfigured)
+                .firstOrNull() != WakeControlBackend.GITHUB_DIRECT
+        ) return null
+        return IdleWakeTarget(lifecycleToken, wake.accountId, codespaceName)
+    }
+
+    private fun observeCodespaceIdleTime() {
+        val tun = vpnInterface ?: return
+        val profile = activeProfile ?: return
+        val wake = if (activeAccountId != null && CodespaceProfileIdentity.hasKnownOrigin(profile)) {
+            activeWakeRecoveryConfig()
+        } else null
+        val target = wake?.let { idleWakeTarget(profile, activeLifecycleToken, it) }
+        val githubToken = wake?.request?.githubToken
+        if (target == null || githubToken == null) {
+            codespaceIdleWakeTimer.clear()
+            return
+        }
+        if (!codespaceIdleWakeTimer.canObserve(target, SystemClock.elapsedRealtime())) return
+
+        scope.launch {
+            if (!isTunnelCurrent(target.lifecycleToken, tun) || waitingForUnderlyingNetwork) return@launch
+            if (!codespaceIdleWakeTimer.beginObservation(target, SystemClock.elapsedRealtime())) return@launch
+            val status = githubCoordinator.readIdleStatus(target.codespaceName, githubToken) ?: return@launch
+            synchronized(this@G2RayVpnService) {
+                // Lifecycle and account bind this metadata; LTE/Wi-Fi handoffs do not invalidate it.
+                if (isTunnelCurrent(target.lifecycleToken, tun)) {
+                    val currentWake = activeWakeRecoveryConfig() ?: return@synchronized
+                    val currentProfile = activeProfile ?: return@synchronized
+                    if (idleWakeTarget(currentProfile, target.lifecycleToken, currentWake) == target) {
+                        codespaceIdleWakeTimer.observe(target, status, System.currentTimeMillis(), SystemClock.elapsedRealtime())
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun requestRecoveryWake(
+        wake: WakeRecoveryConfig,
+        profile: G2RayProfile,
+        tun: ParcelFileDescriptor,
+        lifecycleToken: Long,
+        maxWaitMs: Long,
+        retryCooldown: WakeRetryCooldown,
+        prioritizeIdleWake: Boolean = false
+    ): CodespaceWakeOutcome {
+        val outcome = codespaceWakeCoordinator.ensureReady(
+            request = wake.request,
+            maxWaitMs = maxWaitMs,
+            prioritizeIdleWake = prioritizeIdleWake
+        ) { progress ->
+            retryCooldown.record(progress.retryAfterMs)
+            markTunnelUnverified(progress.message)
+        }
+        if (outcome is CodespaceWakeOutcome.Ready && isTunnelCurrent(lifecycleToken, tun)) {
+            activeAccountId?.let { id ->
+                runCatching { com.g2ray.client.data.QuotaEstimateStore(secureStore).clearConfirmedBlock(id) }
+            }
+            val keyId = when (outcome.backend) {
+                WakeControlBackend.WORKER -> wake.workerApiKeyId
+                WakeControlBackend.GITHUB_DIRECT -> wake.githubApiKeyId
+            }
+            keyId?.let { runCatching { accountRepository.updateApiKeyLastUsed(it) } }
+            val target = idleWakeTarget(profile, lifecycleToken, wake)
+            if (target != null && outcome.githubResponse != null) {
+                codespaceIdleWakeTimer.observe(
+                    target, outcome.githubResponse, System.currentTimeMillis(), SystemClock.elapsedRealtime()
+                )
+            }
+        }
+        return outcome
     }
 
     private suspend fun restartRouteOnce(
@@ -2714,6 +2807,28 @@ class G2RayVpnService : VpnService() {
         deadlineMs: Long
     ): RunningRouteResult {
         var lastError = initialError
+        val nowMs = SystemClock.elapsedRealtime()
+        val earlyWake = if (initialFailureScope == RouteFailureScope.XrayRoute &&
+            codespaceIdleWakeTimer.isNear(nowMs) && !waitingForUnderlyingNetwork &&
+            isTunnelCurrent(lifecycleToken, tun)
+        ) {
+            val wake = activeWakeRecoveryConfig()
+            val target = wake?.let { idleWakeTarget(profile, lifecycleToken, it) }
+            val wakeBudgetMs = minOf(IDLE_PRIORITY_WAKE_TIMEOUT_MS, deadlineMs - nowMs)
+            if (wake != null && target != null && wakeBudgetMs > 0 &&
+                codespaceIdleWakeTimer.claimIfNear(target, nowMs)
+            ) {
+                markTunnelUnverified("The route failed near the estimated Codespace idle timeout. Checking GitHub first...")
+                requestRecoveryWake(wake, profile, tun, lifecycleToken, wakeBudgetMs, retryCooldown, prioritizeIdleWake = true)
+            } else null
+        } else null
+        if (earlyWake is CodespaceWakeOutcome.Ready && !earlyWake.githubAlreadyAvailable &&
+            !waitingForUnderlyingNetwork && isTunnelCurrent(lifecycleToken, tun)
+        ) {
+            // A newly available host may be usable through the existing core.
+            val route = withTimeoutOrNull(IDLE_PRIORITY_ROUTE_CHECK_MS) { verifyRouteAfterTransition() }
+            if (route?.success == true) return route
+        }
         if (initialFailureScope == RouteFailureScope.PacketEngine && activeEngine == ActiveVpnEngine.Hev) {
             markTunnelUnverified("The Android packet path stalled; restarting HEV without waking Codespaces...")
             val hevRepair = restartHevDataPathOnce(tun, lifecycleToken)
@@ -2747,33 +2862,20 @@ class G2RayVpnService : VpnService() {
         ) return fastAlternative
         lastError = fastAlternative?.error ?: lastError
 
-        val wake = activeWakeRecoveryConfig(activeAccountId)
-        if (wake == null) {
-            return tryAlternativeStoredProfiles(profile, tun, lifecycleToken)
-                ?: RunningRouteResult(false, "$lastError No Codespace wake method is configured.")
-        }
-        val remainingMs = deadlineMs - SystemClock.elapsedRealtime()
-        if (remainingMs <= 0L) {
-            return RunningRouteResult(false, "Tunnel recovery deadline reached; automatic retry remains enabled",
-                retryAfterMs = retryCooldown.remainingMs())
-        }
-        val outcome = codespaceWakeCoordinator.ensureReady(
-            request = wake.request,
-            maxWaitMs = remainingMs
-        ) { progress ->
-            retryCooldown.record(progress.retryAfterMs)
-            markTunnelUnverified(progress.message)
+        // Use the early result instead of issuing a second wake during this recovery attempt.
+        val outcome = earlyWake ?: run {
+            val wake = activeWakeRecoveryConfig()
+                ?: return tryAlternativeStoredProfiles(profile, tun, lifecycleToken)
+                    ?: RunningRouteResult(false, "$lastError No Codespace wake method is configured.")
+            val remainingMs = deadlineMs - SystemClock.elapsedRealtime()
+            if (remainingMs <= 0L) {
+                return RunningRouteResult(false, "Tunnel recovery deadline reached; automatic retry remains enabled",
+                    retryAfterMs = retryCooldown.remainingMs())
+            }
+            requestRecoveryWake(wake, profile, tun, lifecycleToken, remainingMs, retryCooldown)
         }
         when (outcome) {
             is CodespaceWakeOutcome.Ready -> {
-                activeAccountId?.let { id ->
-                    runCatching { com.g2ray.client.data.QuotaEstimateStore(secureStore).clearConfirmedBlock(id) }
-                }
-                val keyId = when (outcome.backend) {
-                    WakeControlBackend.WORKER -> wake.workerApiKeyId
-                    WakeControlBackend.GITHUB_DIRECT -> wake.githubApiKeyId
-                }
-                keyId?.let { runCatching { accountRepository.updateApiKeyLastUsed(it) } }
                 if (!outcome.routeReady) {
                     val directRoute = waitForDirectRouteAfterStart(
                         profile = profile,

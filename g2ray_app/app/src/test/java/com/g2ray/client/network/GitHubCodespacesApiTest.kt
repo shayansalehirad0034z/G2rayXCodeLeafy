@@ -155,12 +155,14 @@ class GitHubCodespacesApiTest {
         var getCallsAtFirstStart: Int? = null
         var startIOException: java.io.IOException? = null
         var cancelBeforeStartIOException = false
+        var statusDelayMs = 0L
 
         override suspend fun getCodespace(
             codespaceName: String,
             authorization: String
         ): Response<GitHubCodespaceResponse> {
             getCalls++
+            if (statusDelayMs > 0) kotlinx.coroutines.delay(statusDelayMs)
             return getResponses.removeFirst()
         }
 
@@ -186,6 +188,57 @@ class GitHubCodespacesApiTest {
         val outcome = coordinator.ensureAvailable("demo", "token")
 
         assertTrue(outcome is GitHubCodespaceOutcome.Ready)
+        assertEquals(1, api.getCalls)
+        assertEquals(0, api.startCalls)
+    }
+
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun idlePriorityStatusDoesNotBlockNormalRecoveryOnSlowGitHub() = runTest {
+        val api = FakeGitHubApi(ArrayDeque()).apply { statusDelayMs = 12_000L }
+        val outcome = GitHubCodespaceCoordinator(api, nowMs = { testScheduler.currentTime })
+            .ensureAvailable("demo", "token", prioritizeIdleWake = true)
+
+        assertTrue(outcome is GitHubCodespaceOutcome.TimedOut)
+        assertEquals(3_000L, testScheduler.currentTime)
+        assertEquals(1, api.getCalls)
+        assertEquals(0, api.startCalls)
+    }
+
+    @Test
+    fun idlePriorityLeavesAnAvailableHostRunning() = runTest {
+        val api = FakeGitHubApi(ArrayDeque(listOf(
+            Response.success(GitHubCodespaceResponse(name = "demo", state = "Available"))
+        )))
+        val outcome = GitHubCodespaceCoordinator(api, nowMs = { 0L })
+            .ensureAvailable("demo", "token", prioritizeIdleWake = true) as GitHubCodespaceOutcome.Ready
+
+        assertTrue(outcome.alreadyAvailable)
+        assertEquals(1, api.getCalls)
+        assertEquals(0, api.startCalls)
+    }
+
+    @Test
+    fun idlePriorityOnlyStartsAfterMatchingStoppedStatus() = runTest {
+        val api = FakeGitHubApi(
+            ArrayDeque(listOf(Response.success(GitHubCodespaceResponse(name = "demo", state = "Shutdown")))),
+            ArrayDeque(listOf(Response.success(GitHubCodespaceResponse(name = "demo", state = "Available"))))
+        )
+        val outcome = GitHubCodespaceCoordinator(api, nowMs = { 0L })
+            .ensureAvailable("demo", "token", prioritizeIdleWake = true) as GitHubCodespaceOutcome.Ready
+
+        assertEquals(false, outcome.alreadyAvailable)
+        assertEquals(1, api.getCallsAtFirstStart)
+        assertEquals(1, api.startCalls)
+    }
+
+    @Test
+    fun idlePriorityRejectsUnidentifiedStoppedStatusWithoutStarting() = runTest {
+        val api = FakeGitHubApi(ArrayDeque(listOf(Response.success(GitHubCodespaceResponse(state = "Shutdown")))))
+        val outcome = GitHubCodespaceCoordinator(api, nowMs = { 0L })
+            .ensureAvailable("demo", "token", prioritizeIdleWake = true)
+
+        assertTrue(outcome is GitHubCodespaceOutcome.Failed)
         assertEquals(1, api.getCalls)
         assertEquals(0, api.startCalls)
     }
