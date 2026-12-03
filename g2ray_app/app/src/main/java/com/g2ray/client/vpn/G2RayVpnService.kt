@@ -2862,8 +2862,11 @@ class G2RayVpnService : VpnService() {
         ) return fastAlternative
         lastError = fastAlternative?.error ?: lastError
 
-        // Use the early result instead of issuing a second wake during this recovery attempt.
-        val outcome = earlyWake ?: run {
+        // A timed-out initial GET could not have started the host. Only this
+        // case can proceed to the usual wake after local alternatives fail.
+        val outcome = earlyWake?.takeUnless {
+            it is CodespaceWakeOutcome.TimedOut && it.idlePreflightOnly && it.retryAfterMs == null
+        } ?: run {
             val wake = activeWakeRecoveryConfig()
                 ?: return tryAlternativeStoredProfiles(profile, tun, lifecycleToken)
                     ?: RunningRouteResult(false, "$lastError No Codespace wake method is configured.")

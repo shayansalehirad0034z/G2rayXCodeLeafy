@@ -17,7 +17,9 @@ import com.g2ray.client.model.VpnEngineMode
 import com.g2ray.client.network.WakeRetryCooldown
 import com.g2ray.client.network.CodespaceWakeCoordinator
 import com.g2ray.client.network.GitHubCodespaceOutcome
+import com.g2ray.client.network.GitHubCodespaceCoordinator
 import com.g2ray.client.network.GitHubCodespaceResponse
+import com.g2ray.client.network.GitHubCodespacesApiService
 import com.g2ray.client.parser.VlessUriParser
 import java.lang.reflect.InvocationTargetException
 import java.net.InetAddress
@@ -54,6 +56,7 @@ import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadow.api.Shadow
 import org.json.JSONObject
+import retrofit2.Response
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [Build.VERSION_CODES.S], application = G2RayApplication::class, shadows = [
@@ -408,6 +411,57 @@ class G2RayVpnServiceStartupTest {
             assertTrue((result.retryAfterMs ?: 0L) > 0L)
             assertEquals(1, wakeCalls)
             assertEquals(1, bridge.starts)
+        }
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun expiredIdleStatusCheckStillAllowsNormalWakeAfterLocalRepairFails() = runTest {
+        withRejectedConfigService(runningRouteProbe = RunningRouteProbe { RunningRouteResult(true) }) { service, tun, bridge ->
+            val profile = timedCodespaceProfile(service, 89)
+            bridge.rejectedAddresses = setOf(profile.address)
+            bridge.rejectionError = "Temporary tunnel failure"
+            setField(service, "fullVpnDataPathProbe", object : VpnDataPathProbe {
+                override suspend fun probe() = RunningRouteResult(true)
+            })
+            var statusCalls = 0
+            var startCalls = 0
+            val github = GitHubCodespaceCoordinator(object : GitHubCodespacesApiService {
+                override suspend fun getCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> {
+                    if (++statusCalls == 1) {
+                        assertEquals(0, bridge.starts)
+                        kotlinx.coroutines.delay(4_000L)
+                    }
+                    return Response.success(GitHubCodespaceResponse(name = codespaceName, state = "Shutdown"))
+                }
+
+                override suspend fun startCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> {
+                    assertEquals(1, bridge.starts)
+                    startCalls++
+                    bridge.rejectedAddresses = emptySet()
+                    return Response.success(GitHubCodespaceResponse(name = codespaceName, state = "Available"))
+                }
+            }, nowMs = { testScheduler.currentTime })
+            setField(service, "codespaceWakeCoordinator\$delegate", lazyOf(CodespaceWakeCoordinator(
+                workerWake = { _, _ -> error("Direct mode does not call the Worker") },
+                githubWake = { request, progress ->
+                    github.ensureAvailable(
+                        request.codespaceName, request.token, request.maxWaitMs,
+                        prioritizeIdleWake = request.prioritizeIdleWake, onProgress = progress
+                    )
+                },
+                nowMs = { testScheduler.currentTime }
+            )))
+
+            val result = invokeRoute(
+                service, "recoverRouteWithWorkerAttempt", profile, tun, 0L,
+                "Full route failed", RouteFailureScope.XrayRoute,
+                WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L
+            )
+
+            assertTrue(result.error, result.success)
+            assertEquals(2, statusCalls)
+            assertEquals(1, startCalls)
         }
     }
 

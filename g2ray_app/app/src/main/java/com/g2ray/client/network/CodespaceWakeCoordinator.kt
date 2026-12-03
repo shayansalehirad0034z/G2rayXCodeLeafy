@@ -59,7 +59,8 @@ sealed interface CodespaceWakeOutcome {
     data class TimedOut(
         val message: String,
         val backend: WakeControlBackend,
-        val retryAfterMs: Long? = null
+        val retryAfterMs: Long? = null,
+        val idlePreflightOnly: Boolean = false
     ) : CodespaceWakeOutcome
 }
 
@@ -284,7 +285,8 @@ class CodespaceWakeCoordinator internal constructor(
                         is GitHubCodespaceOutcome.TimedOut -> CodespaceWakeOutcome.TimedOut(
                             message = outcome.message,
                             backend = backend,
-                            retryAfterMs = retryCooldown.remainingMs()
+                            retryAfterMs = retryCooldown.remainingMs(),
+                            idlePreflightOnly = outcome.idlePreflightOnly
                         )
                         is GitHubCodespaceOutcome.Failed -> {
                             if (outcome.retryAllowed) retryCooldown.record(outcome.retryAfterMs)
