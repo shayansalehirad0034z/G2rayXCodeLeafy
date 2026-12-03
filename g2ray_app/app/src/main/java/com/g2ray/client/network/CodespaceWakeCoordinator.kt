@@ -253,6 +253,7 @@ class CodespaceWakeCoordinator internal constructor(
                             reconcileUncertainWorkerWake = reconcileUncertainWorkerWake
                         )
                     ) { progress ->
+                        retryCooldown.record(progress.retryAfterMs)
                         onProgress(
                             CodespaceWakeProgress(
                                 backend = backend,
@@ -262,7 +263,8 @@ class CodespaceWakeCoordinator internal constructor(
                                     CodespaceWakePhase.WAKING
                                 },
                                 message = progress.message,
-                                attempt = progress.attempt
+                                attempt = progress.attempt,
+                                retryAfterMs = progress.retryAfterMs?.let { retryCooldown.remainingMs() }
                             )
                         )
                     }

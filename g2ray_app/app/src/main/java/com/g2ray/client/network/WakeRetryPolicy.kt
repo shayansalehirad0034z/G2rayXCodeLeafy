@@ -73,7 +73,7 @@ internal fun rateLimitRetryAfterMs(
     return 60_000L
 }
 
-private fun retryAfterDelayMs(header: String?, nowEpochMs: Long): Long? {
+internal fun retryAfterDelayMs(header: String?, nowEpochMs: Long): Long? {
     val value = header?.trim()?.takeIf { it.isNotEmpty() } ?: return null
     value.toLongOrNull()?.let { seconds ->
         return seconds.takeIf { it >= 0L }?.coerceAtMost(MAX_WAKE_RETRY_DELAY_MS / 1000L)?.times(1000L)

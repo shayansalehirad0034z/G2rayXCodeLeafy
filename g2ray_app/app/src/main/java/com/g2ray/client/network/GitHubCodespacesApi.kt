@@ -100,7 +100,8 @@ enum class GitHubCodespacePhase {
 data class GitHubCodespaceProgress(
     val phase: GitHubCodespacePhase,
     val message: String,
-    val attempt: Int
+    val attempt: Int,
+    val retryAfterMs: Long? = null
 )
 
 sealed interface GitHubCodespaceOutcome {
@@ -264,6 +265,7 @@ class GitHubCodespaceCoordinator(
                             sleepBeforePoll(POLL_INTERVAL_MS)
                             continue
                         }
+                        val startRetryAfter = startResponse.headers()["Retry-After"]
                         if (startResponse.isSuccessful) {
                             startRequested = true
                             val started = startResponse.body()
@@ -274,7 +276,7 @@ class GitHubCodespaceCoordinator(
                                 if (startedState == "available" && started.pending_operation != true) {
                                     return GitHubCodespaceOutcome.Ready(started)
                                 }
-                                if (startedState == "starting" && startResponse.headers()["Retry-After"] == null) {
+                                if (startedState == "starting" && startRetryAfter == null) {
                                     // Check early once after an acknowledged start. Keep the
                                     // normal cadence for later polls and ambiguous POST replies.
                                     firstRegularPollAtMs = nowMs() + POLL_INTERVAL_MS
@@ -290,13 +292,24 @@ class GitHubCodespaceCoordinator(
                             // the state-changing POST in this operation.
                             startRequested = true
                             uncertainStartFailure = "GitHub start returned HTTP ${startResponse.code()}"
-                            if (startResponse.headers()["Retry-After"] != null) {
+                            if (startRetryAfter != null) {
                                 return failureFrom(startResponse, controlPlaneUnavailable = true)
                             }
                             sleepBeforePoll(POLL_INTERVAL_MS)
                             continue
                         } else {
                             return failureFrom(startResponse)
+                        }
+                        val retryAfterMs = retryAfterDelayMs(startRetryAfter, nowEpochMs())
+                        if (retryAfterMs != null && retryAfterMs > 0L) {
+                            onProgress(GitHubCodespaceProgress(
+                                phase = GitHubCodespacePhase.WAITING,
+                                message = "Waiting before the next GitHub Codespace status check...",
+                                attempt = attempts,
+                                retryAfterMs = retryAfterMs
+                            ))
+                            sleepBeforePoll(maxOf(POLL_INTERVAL_MS, retryAfterMs))
+                            continue
                         }
                     }
                 }

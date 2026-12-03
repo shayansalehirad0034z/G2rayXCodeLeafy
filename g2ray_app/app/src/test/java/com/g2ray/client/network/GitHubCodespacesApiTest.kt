@@ -4,6 +4,7 @@ import com.g2ray.client.model.CodespaceWakeMode
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import okhttp3.Headers.Companion.headersOf
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
@@ -375,6 +376,67 @@ class GitHubCodespacesApiTest {
         assertEquals(1, api.startCalls)
         assertEquals(listOf(1_000L, 2_000L), pollDelays)
         assertEquals(3_000L, elapsed)
+    }
+
+    @Test
+    fun nonReadyStartResponsesRespectRetryAfterBeforePolling() = runTest {
+        val startResponses = listOf(
+            Response.success(GitHubCodespaceResponse(state = "Starting"), headersOf("Retry-After", "12")),
+            error(409, "Already transitioning", mapOf("Retry-After" to "12"))
+        )
+        for (startResponse in startResponses) {
+            var elapsed = 0L
+            val api = FakeGitHubApi(
+                ArrayDeque(listOf(
+                    Response.success(GitHubCodespaceResponse(state = "Shutdown")),
+                    Response.success(GitHubCodespaceResponse(state = "Available"))
+                )),
+                ArrayDeque(listOf(startResponse))
+            )
+            val outcome = GitHubCodespaceCoordinator(api, nowMs = { elapsed }, sleep = { elapsed += it })
+                .ensureAvailable("demo", "token")
+
+            assertTrue(outcome is GitHubCodespaceOutcome.Ready)
+            assertEquals(12_000L, elapsed)
+            assertEquals(2, api.getCalls)
+            assertEquals(1, api.startCalls)
+        }
+    }
+
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun acceptedStartPreservesDatedRetryAfterAcrossWakeDeadline() = runTest {
+        val api = FakeGitHubApi(
+            ArrayDeque(listOf(
+                Response.success(GitHubCodespaceResponse(state = "Shutdown")),
+                Response.success(GitHubCodespaceResponse(state = "Available"))
+            )),
+            ArrayDeque(listOf(Response.success(
+                GitHubCodespaceResponse(state = "Starting"),
+                headersOf("Retry-After", "Tue, 01 Jan 2030 00:01:30 GMT")
+            )))
+        )
+        val github = GitHubCodespaceCoordinator(
+            api,
+            nowMs = { testScheduler.currentTime },
+            nowEpochMs = { 1_893_456_000_000L + testScheduler.currentTime }
+        )
+        val coordinator = CodespaceWakeCoordinator(
+            workerWake = { _, _ -> error("Worker must not be used in direct mode") },
+            githubWake = { request, progress ->
+                github.ensureAvailable("demo", "token", maxWaitMs = request.maxWaitMs, onProgress = progress)
+            },
+            nowMs = { testScheduler.currentTime }
+        )
+        val outcome = coordinator.ensureReady(
+            CodespaceWakeRequest(CodespaceWakeMode.GITHUB_DIRECT, "demo", githubToken = "token"),
+            maxWaitMs = 5_000L
+        ) as CodespaceWakeOutcome.TimedOut
+
+        assertEquals(5_000L, testScheduler.currentTime)
+        assertEquals(85_000L, outcome.retryAfterMs)
+        assertEquals(1, api.getCalls)
+        assertEquals(1, api.startCalls)
     }
 
     @Test
