@@ -153,6 +153,7 @@ class GitHubCodespaceCoordinator(
         var uncertainStartFailure: String? = if (reconcileUncertainWorkerWake) "Worker wake response was lost" else null
         var uncertainStoppedChecks = 0
         var consecutiveServerErrors = 0
+        var firstRegularPollAtMs: Long? = null
         suspend fun sleepBeforePoll(requestedMs: Long) {
             val remainingMs = (maxWaitMs - (nowMs() - startedAt)).coerceAtLeast(0L)
             val delayMs = minOf(requestedMs, remainingMs)
@@ -189,6 +190,7 @@ class GitHubCodespaceCoordinator(
             }
 
             if (!statusResponse.isSuccessful) {
+                firstRegularPollAtMs = null
                 if (statusResponse.code() in 500..599) {
                     consecutiveServerErrors++
                     if (consecutiveServerErrors >= 3 || statusResponse.headers()["Retry-After"] != null) {
@@ -267,11 +269,18 @@ class GitHubCodespaceCoordinator(
                             val started = startResponse.body()
                             if (started == null || !identifiesCodespace(started, normalizedName)) {
                                 uncertainStartFailure = "GitHub returned an unconfirmed start response"
-                            } else if (
-                                started.state?.trim().equals("available", ignoreCase = true) &&
-                                started.pending_operation != true
-                            ) {
-                                return GitHubCodespaceOutcome.Ready(started)
+                            } else {
+                                val startedState = started.state.orEmpty().trim().lowercase()
+                                if (startedState == "available" && started.pending_operation != true) {
+                                    return GitHubCodespaceOutcome.Ready(started)
+                                }
+                                if (startedState == "starting" && startResponse.headers()["Retry-After"] == null) {
+                                    // Check early once after an acknowledged start. Keep the
+                                    // normal cadence for later polls and ambiguous POST replies.
+                                    firstRegularPollAtMs = nowMs() + POLL_INTERVAL_MS
+                                    sleepBeforePoll(FIRST_CONFIRMED_START_POLL_MS)
+                                    continue
+                                }
                             }
                         } else if (startResponse.code() in setOf(304, 409)) {
                             startRequested = true
@@ -293,7 +302,9 @@ class GitHubCodespaceCoordinator(
                 }
             }
 
-            sleepBeforePoll(POLL_INTERVAL_MS)
+            val pollDelay = firstRegularPollAtMs?.let { (it - nowMs()).coerceAtLeast(0L) } ?: POLL_INTERVAL_MS
+            firstRegularPollAtMs = null
+            sleepBeforePoll(pollDelay)
         }
 
         return GitHubCodespaceOutcome.TimedOut(
@@ -359,6 +370,7 @@ class GitHubCodespaceCoordinator(
     }
 
     private companion object {
+        const val FIRST_CONFIRMED_START_POLL_MS = 1_000L
         const val POLL_INTERVAL_MS = 3_000L
     }
 }

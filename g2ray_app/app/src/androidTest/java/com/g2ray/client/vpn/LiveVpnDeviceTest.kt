@@ -32,6 +32,7 @@ import com.g2ray.client.ui.G2RayViewModel
 import com.g2ray.client.model.ActiveVpnEngine
 import com.g2ray.client.model.ApiKeyKind
 import com.g2ray.client.model.CodespaceWakeMode
+import com.g2ray.client.model.G2RayProfile
 import com.g2ray.client.model.TunnelState
 import com.g2ray.client.model.TunnelTrafficSource
 import com.g2ray.client.model.Transport
@@ -42,8 +43,11 @@ import com.g2ray.client.network.CodespaceWakeOutcome
 import com.g2ray.client.network.CodespaceWakeRequest
 import com.g2ray.client.network.GitHubCodespaceCoordinator
 import com.g2ray.client.network.GitHubNetwork
+import com.g2ray.client.network.WakeBackendSelector
+import com.g2ray.client.network.WakeControlBackend
 import com.g2ray.client.network.WorkerNetwork
 import com.g2ray.client.network.WorkerRouteCoordinator
+import com.g2ray.client.parser.CodespaceProfileIdentity
 import com.g2ray.client.parser.VlessUriParser
 import java.io.ByteArrayInputStream
 import java.io.IOException
@@ -284,6 +288,50 @@ class LiveVpnDeviceTest {
             results.filter { it.first == "direct" }.all { it.second.successfulSamples >= 2 })
         assertTrue("The experimental route failed its health quorum on the phone",
             results.filter { it.first == "experimental" }.all { it.second.successfulSamples >= 2 })
+    }
+
+    @Test
+    fun selectedProfileMatchesExpectedWakeOrigin() {
+        val args = InstrumentationRegistry.getArguments()
+        val expectedCodespace = args.getString("expectedCodespace")
+        assumeTrue("Supply an expectedCodespace for read-only profile inspection", !expectedCodespace.isNullOrBlank())
+        val context = ApplicationProvider.getApplicationContext<G2RayApplication>()
+        val repository = context.accountRepository
+        assertTrue("Saved data failed to load", repository.loadError.value == null)
+        val selection = repository.activeSelection.value
+        val selected = repository.profiles.value.firstOrNull { it.id == selection.profileId }
+            ?: error("Select a profile for the expected Codespace before this test")
+        assertExpectedDirectWake(
+            context, requireNotNull(expectedCodespace), selected.accountId,
+            VlessUriParser.parse(selected.rawUri).getOrThrow()
+        )
+    }
+
+    private fun assertExpectedDirectWake(
+        context: G2RayApplication,
+        expectedCodespace: String,
+        profileAccountId: String,
+        profile: G2RayProfile
+    ) {
+        require(InstrumentationRegistry.getArguments().getString("wakeBackend") == null) {
+            "Expected-origin checks must use the saved wake mode"
+        }
+        val repository = context.accountRepository
+        val selectedAccountId = repository.activeSelection.value.accountId
+        val request = selectedWakeRequest(context)
+        val profileMatches = CodespaceProfileIdentity.matches(profile, expectedCodespace)
+        val accountMatches = request.githubCodespaceName.equals(expectedCodespace, ignoreCase = true) &&
+            repository.accounts.value.any { it.id == selectedAccountId && it.enabled }
+        val bindingMatches = profileAccountId == selectedAccountId
+        val directFirst = WakeBackendSelector.order(request.mode, request.workerConfigured, request.githubDirectConfigured)
+            .firstOrNull() == WakeControlBackend.GITHUB_DIRECT
+        report("event=expected_origin_setup account_matches=$accountMatches profile_matches=$profileMatches " +
+            "account_binding_matches=$bindingMatches direct_configured=${request.githubDirectConfigured} " +
+            "direct_first=$directFirst transport=${profile.transport} " +
+            "vpn_permission_granted=${VpnService.prepare(context) == null}")
+        assertTrue("Select the enabled account and profile belonging to the expected Codespace",
+            accountMatches && profileMatches && bindingMatches)
+        assertTrue("Configure direct GitHub wake for the expected Codespace", directFirst)
     }
 
     @Test
@@ -712,6 +760,10 @@ class LiveVpnDeviceTest {
         val tuning = args.getString("xhttpTuning") ?: "saved"
         require(tuning == "saved" || !uiStart) { "UI startup must use the unchanged saved profile" }
         val parsedProfile = VlessUriParser.parse(savedProfile!!.rawUri).getOrThrow()
+        val expectedCodespace = args.getString("expectedCodespace")
+        if (expectedCodespace != null) {
+            assertExpectedDirectWake(context, expectedCodespace, savedProfile.accountId, parsedProfile)
+        }
         val factors = Regex("ablate-(60000|1000000)-(10|30)-(0|20)").matchEntire(tuning)
         val profile = when {
             tuning == "saved" -> parsedProfile
@@ -806,6 +858,14 @@ class LiveVpnDeviceTest {
                 }
             }
             assertEquals("Tunnel failed to verify: ${connected.message}", TunnelState.Connected, connected.tunnelState)
+            if (expectedCodespace != null) {
+                val service = requireNotNull(SocketProtector.vpnService)
+                val actualProfile = G2RayVpnService::class.java.getDeclaredField("activeProfile")
+                    .apply { isAccessible = true }.get(service) as? G2RayProfile
+                assertTrue("The verified route did not belong to the expected Codespace",
+                    actualProfile != null && CodespaceProfileIdentity.matches(actualProfile, expectedCodespace))
+                report("event=expected_runtime_origin matched=true")
+            }
             val actualEngine = requireNotNull(connected.activeVpnEngine) { "Verified VPN has no active engine" }
             if (mode != VpnEngineMode.Auto) {
                 val requestedEngine = if (mode == VpnEngineMode.XrayNative) ActiveVpnEngine.XrayNative else ActiveVpnEngine.Hev
@@ -1052,6 +1112,7 @@ class LiveVpnDeviceTest {
             ).bufferedReader().use { it.readText() }
             assertEquals("Refuse to change a radio that was not originally enabled",
                 "1", shell("settings get global mobile_data").trim())
+            assertResponsiveQuorum(probeHttpsQuorum(client, "pre_outage_pool"), "pre_outage_pool")
             val startedAt = SystemClock.elapsedRealtime()
             // Keep restoration in the on-device script and the non-cancellable cleanup.
             val radioCycle = async(Dispatchers.IO) {
@@ -1084,8 +1145,18 @@ class LiveVpnDeviceTest {
                     TunnelState.Connected, recovered.tunnelState)
                 report("event=physical_network_tunnel_verified " +
                     "after_network_return_ms=${SystemClock.elapsedRealtime() - restoredAt}")
+                // Keep the pre-outage client and its pool for the first requests.
+                // OkHttp can still reconnect individual sockets; see the timing trace.
+                var firstRetainedResponseMs: Long? = null
+                val retained = probeHttpsQuorum(client, "physical_network_retained_pool") { _, finished ->
+                    if (firstRetainedResponseMs == null) firstRetainedResponseMs = finished - restoredAt
+                }
+                report("event=physical_network_retained_pool " +
+                    "first_responsive_after_return_ms=$firstRetainedResponseMs responsive=$retained")
                 client.connectionPool.evictAll()
-                assertResponsiveQuorum(probeHttpsQuorum(client, "physical_network_recovery"), "physical_network_recovery")
+                val fresh = probeHttpsQuorum(client, "physical_network_recovery")
+                assertResponsiveQuorum(retained, "physical_network_retained_pool")
+                assertResponsiveQuorum(fresh, "physical_network_recovery")
                 report("event=physical_network_recovery_verified outage_command_ms=8000 " +
                     "after_network_return_ms=${SystemClock.elapsedRealtime() - restoredAt} " +
                     "total_ms=${SystemClock.elapsedRealtime() - startedAt}")
@@ -1558,6 +1629,7 @@ class LiveVpnDeviceTest {
         message.startsWith("Checking Codespace state with GitHub") -> "direct_check"
         message.startsWith("Starting Codespace through GitHub") -> "direct_start"
         message.startsWith("Waiting for GitHub") -> "direct_settling"
+        message.startsWith("Codespace is available; verifying") -> "direct_route_verification"
         message.startsWith("No underlying network") -> "network_wait"
         message.contains("Retrying automatically") -> "retry_backoff"
         message.contains("Recovering...") -> "initial_route_failure"

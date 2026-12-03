@@ -363,7 +363,7 @@ class G2RayVpnServiceStartupTest {
                 val result = invokeRoute(
                     service, "recoverRouteWithWorkerAttempt", profile("front.example"), tun, 0L,
                     "Primary DNS unavailable", RouteFailureScope.XrayRoute,
-                    WakeRetryCooldown(SystemClock::elapsedRealtime)
+                    WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L
                 )
                 assertTrue(result.success)
                 assertEquals(listOf("203.0.113.2"), bridge.addresses)
@@ -446,7 +446,7 @@ class G2RayVpnServiceStartupTest {
                 val result = invokeRoute(
                     service, "recoverRouteWithWorkerAttempt", profile("front.example"), tun, 0L,
                     "Primary DNS unavailable", RouteFailureScope.EndpointResolution,
-                    WakeRetryCooldown(SystemClock::elapsedRealtime)
+                    WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L
                 )
                 assertTrue(result.success)
                 assertEquals(listOf("203.0.113.3"), bridge.addresses)
@@ -479,7 +479,7 @@ class G2RayVpnServiceStartupTest {
                 val result = invokeRoute(
                     service, "recoverRouteWithWorkerAttempt", profile("front.example"), tun, 0L,
                     "Primary DNS unavailable", RouteFailureScope.EndpointResolution,
-                    WakeRetryCooldown(SystemClock::elapsedRealtime)
+                    WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L
                 )
                 assertFalse(result.success)
                 assertTrue(result.retryAllowed)
@@ -668,7 +668,7 @@ class G2RayVpnServiceStartupTest {
             val result = invokeRoute(
                 service, "recoverRouteWithWorkerAttempt", profile(), tun, 0L,
                 "Initial route timed out", RouteFailureScope.XrayRoute,
-                WakeRetryCooldown(SystemClock::elapsedRealtime)
+                WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L
             )
 
             assertFalse(result.retryAllowed)

@@ -2650,9 +2650,12 @@ class G2RayVpnService : VpnService() {
         initialError: String,
         initialFailureScope: RouteFailureScope = RouteFailureScope.Unknown
     ): RunningRouteResult {
+        val deadlineMs = SystemClock.elapsedRealtime() + WORKER_ROUTE_RECOVERY_TIMEOUT_MS
         val retryCooldown = WakeRetryCooldown(SystemClock::elapsedRealtime)
         return withTimeoutOrNull(WORKER_ROUTE_RECOVERY_TIMEOUT_MS) {
-            recoverRouteWithinDeadline(profile, tun, lifecycleToken, initialError, initialFailureScope, retryCooldown)
+            recoverRouteWithinDeadline(
+                profile, tun, lifecycleToken, initialError, initialFailureScope, retryCooldown, deadlineMs
+            )
         } ?: RunningRouteResult(
             false, "Tunnel recovery deadline reached; automatic retry remains enabled",
             retryAfterMs = retryCooldown.remainingMs()
@@ -2665,7 +2668,8 @@ class G2RayVpnService : VpnService() {
         lifecycleToken: Long,
         initialError: String,
         initialFailureScope: RouteFailureScope,
-        retryCooldown: WakeRetryCooldown
+        retryCooldown: WakeRetryCooldown,
+        deadlineMs: Long
     ): RunningRouteResult {
         var recoveryError = initialError
         while (isTunnelCurrent(lifecycleToken, tun)) {
@@ -2679,7 +2683,8 @@ class G2RayVpnService : VpnService() {
                 lifecycleToken = lifecycleToken,
                 initialError = recoveryError,
                 initialFailureScope = initialFailureScope,
-                retryCooldown = retryCooldown
+                retryCooldown = retryCooldown,
+                deadlineMs = deadlineMs
             )
             val route = if (recovered.success) routeOnCurrentNetwork(
                 recovered, recovered.verifiedNetworkGeneration ?: recoveryNetworkGeneration
@@ -2705,7 +2710,8 @@ class G2RayVpnService : VpnService() {
         lifecycleToken: Long,
         initialError: String,
         initialFailureScope: RouteFailureScope,
-        retryCooldown: WakeRetryCooldown
+        retryCooldown: WakeRetryCooldown,
+        deadlineMs: Long
     ): RunningRouteResult {
         var lastError = initialError
         if (initialFailureScope == RouteFailureScope.PacketEngine && activeEngine == ActiveVpnEngine.Hev) {
@@ -2746,9 +2752,14 @@ class G2RayVpnService : VpnService() {
             return tryAlternativeStoredProfiles(profile, tun, lifecycleToken)
                 ?: RunningRouteResult(false, "$lastError No Codespace wake method is configured.")
         }
+        val remainingMs = deadlineMs - SystemClock.elapsedRealtime()
+        if (remainingMs <= 0L) {
+            return RunningRouteResult(false, "Tunnel recovery deadline reached; automatic retry remains enabled",
+                retryAfterMs = retryCooldown.remainingMs())
+        }
         val outcome = codespaceWakeCoordinator.ensureReady(
             request = wake.request,
-            maxWaitMs = WORKER_ROUTE_RECOVERY_TIMEOUT_MS
+            maxWaitMs = remainingMs
         ) { progress ->
             retryCooldown.record(progress.retryAfterMs)
             markTunnelUnverified(progress.message)
@@ -2942,16 +2953,25 @@ class G2RayVpnService : VpnService() {
                 )
                 if (!desiredConnected || !isTunnelCurrent(token, tun)) break
                 lifecycleOperationMutex.withLock {
-                    val profile = activeProfile ?: return@withLock
+                    if (!desiredConnected || !isTunnelCurrent(token, tun)) return@launch
+                    val profile = activeProfile
+                    if (profile == null) {
+                        withContext(Dispatchers.Main) {
+                            if (desiredConnected && isTunnelCurrent(token, tun)) {
+                                failClosed("No active VPN profile is available to reconnect")
+                            }
+                        }
+                        return@launch
+                    }
                     val route = try {
-                        recoverRouteWithWorker(profile, tun, token, reason)
+                        recoverRouteWithWorker(profile, tun, token, retryReason)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (error: Exception) {
                         RunningRouteResult(false, error.localizedMessage ?: "Recovery temporarily unavailable")
                     }
                     retryWaitMs = route.retryAfterMs
-                    retryReason = route.error ?: reason
+                    retryReason = route.error ?: retryReason
                     retryNetworkGeneration = underlyingNetworkGeneration.get()
                     withContext(Dispatchers.Main) {
                         if (!desiredConnected || !isTunnelCurrent(token, tun)) return@withContext
@@ -2963,7 +2983,7 @@ class G2RayVpnService : VpnService() {
                         } else if (!route.retryAllowed) {
                             failClosed(route.error ?: "VPN needs configuration changes")
                         } else {
-                            markTunnelUnverified("${route.error ?: reason} Retrying automatically...")
+                            markTunnelUnverified("$retryReason Retrying automatically...")
                         }
                     }
                     if (route.success || !route.retryAllowed) return@launch

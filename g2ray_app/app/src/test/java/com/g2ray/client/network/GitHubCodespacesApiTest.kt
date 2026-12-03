@@ -349,6 +349,7 @@ class GitHubCodespacesApiTest {
     @Test
     fun shutdownCodespaceStartsOnceThenPollsUntilAvailable() = runTest {
         var elapsed = 0L
+        val pollDelays = mutableListOf<Long>()
         val api = FakeGitHubApi(
             getResponses = ArrayDeque(
                 listOf(
@@ -364,7 +365,7 @@ class GitHubCodespacesApiTest {
         val coordinator = GitHubCodespaceCoordinator(
             api,
             nowMs = { elapsed },
-            sleep = { elapsed += it }
+            sleep = { pollDelays += it; elapsed += it }
         )
 
         val outcome = coordinator.ensureAvailable("demo", "token")
@@ -372,6 +373,8 @@ class GitHubCodespacesApiTest {
         assertTrue(outcome is GitHubCodespaceOutcome.Ready)
         assertEquals(3, api.getCalls)
         assertEquals(1, api.startCalls)
+        assertEquals(listOf(1_000L, 2_000L), pollDelays)
+        assertEquals(3_000L, elapsed)
     }
 
     @Test
