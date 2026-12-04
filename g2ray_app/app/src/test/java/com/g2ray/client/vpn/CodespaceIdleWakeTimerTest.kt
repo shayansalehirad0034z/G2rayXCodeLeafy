@@ -71,6 +71,38 @@ class CodespaceIdleWakeTimerTest {
     }
 
     @Test
+    fun failedProbeStatusReadsAreThrottledWithinTheUnclaimedWindow() {
+        val timer = timer()
+        assertFalse(timer.beginFailureStatusCheck(target, due - 5 * minuteMs - 1))
+        assertFalse(timer.beginFailureStatusCheck(target.copy(accountId = "other"), due))
+        assertTrue(timer.beginFailureStatusCheck(target, due))
+        assertFalse(timer.beginFailureStatusCheck(target, due + 14_999L))
+        assertTrue(timer.beginFailureStatusCheck(target, due + 15_000L))
+        assertTrue(timer.claimIfNear(target, due + 15_000L))
+        assertFalse(timer.beginFailureStatusCheck(target, due + 30_000L))
+    }
+
+    @Test
+    fun onlyMatchingNonPendingStoppedStatusCanAccelerateRecovery() {
+        val timer = timer()
+        assertTrue(timer.beginFailureStatusCheck(target, due))
+        val stopped = initialStatus.copy(state = "Shutdown")
+        assertTrue(timer.confirmsShutdown(target, stopped, due))
+        assertTrue(timer.confirmsShutdown(target, stopped.copy(state = " stopped "), due))
+        assertFalse(timer.confirmsShutdown(target, null, due))
+        assertFalse(timer.confirmsShutdown(target, stopped.copy(name = "unrelated"), due))
+        assertFalse(timer.confirmsShutdown(target, stopped.copy(pending_operation = true), due))
+        assertFalse(timer.confirmsShutdown(target, initialStatus, due))
+        assertFalse(timer.confirmsShutdown(target, stopped.copy(state = "ShuttingDown"), due))
+        assertFalse(timer.confirmsShutdown(target.copy(lifecycleToken = 2), stopped, due))
+        assertFalse(timer.confirmsShutdown(target, stopped, due + 5 * minuteMs + 1))
+        timer.observe(target, initialStatus.copy(last_used_at = "2030-01-01T00:10:00Z"),
+            wallMs + 89 * minuteMs, due)
+        assertFalse(timer.confirmsShutdown(target, stopped, due))
+        assertTrue(timer.beginFailureStatusCheck(target, due + 10 * minuteMs))
+    }
+
+    @Test
     fun missingMismatchedAndInvalidMetadataDoesNotArmWake() {
         for (status in listOf(
             initialStatus.copy(name = null),

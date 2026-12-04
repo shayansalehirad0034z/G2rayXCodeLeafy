@@ -13,7 +13,8 @@ internal class CodespaceIdleWakeTimer {
         val minutes: Int,
         val dueMs: Long,
         var claimed: Boolean = false,
-        var refreshRequested: Boolean = false
+        var refreshRequested: Boolean = false,
+        var lastFailureStatusCheckMs: Long? = null
     )
 
     private var target: IdleWakeTarget? = null
@@ -47,6 +48,21 @@ internal class CodespaceIdleWakeTimer {
     @Synchronized
     fun isNear(elapsedMs: Long): Boolean =
         estimate?.let { !it.claimed && elapsedMs - it.dueMs in -WINDOW_MS..WINDOW_MS } == true
+
+    @Synchronized
+    fun beginFailureStatusCheck(requested: IdleWakeTarget, elapsedMs: Long): Boolean {
+        val current = estimate ?: return false
+        if (target != requested || !isNear(elapsedMs) ||
+            current.lastFailureStatusCheckMs?.let { elapsedMs - it < FAILURE_STATUS_CHECK_INTERVAL_MS } == true
+        ) return false
+        current.lastFailureStatusCheckMs = elapsedMs
+        return true
+    }
+
+    @Synchronized
+    fun confirmsShutdown(requested: IdleWakeTarget, status: GitHubCodespaceResponse?, elapsedMs: Long): Boolean =
+        target == requested && isNear(elapsedMs) && status != null && status.name == requested.codespaceName &&
+            status.pending_operation != true && status.state?.trim()?.lowercase() in setOf("shutdown", "stopped")
 
     @Synchronized
     fun observe(requested: IdleWakeTarget, status: GitHubCodespaceResponse, wallMs: Long, elapsedMs: Long) {
@@ -85,5 +101,6 @@ internal class CodespaceIdleWakeTimer {
     private companion object {
         val TIMESTAMP = Regex("""(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d{1,9})?(Z|[+-]\d\d:\d\d)""")
         const val WINDOW_MS = 5 * 60_000L
+        const val FAILURE_STATUS_CHECK_INTERVAL_MS = 15_000L
     }
 }

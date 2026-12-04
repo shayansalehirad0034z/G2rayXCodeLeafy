@@ -198,13 +198,14 @@ time remaining. This is based on GitHub's last-used timestamp, not a
 guarantee of when the host will stop. The panel does not poll GitHub.
 
 Android can read the same metadata for a matching profile using Direct GitHub
-wake. If the existing health checks confirm a route failure within five minutes
-of the estimate, it checks GitHub first once for that window. It only sends a
-start request if GitHub reports a stopped Codespace with no pending operation.
-If the host is still running or the attempt does not restore connectivity,
-normal local recovery and route fallback continue. The metadata read does not
-delay startup; no alarm, periodic wake request, or synthetic activity is added.
-Missing or unusable timing data keeps the existing recovery order.
+wake. Within five minutes of the estimate, a failed tunnel-route check can
+confirm the stopped state with GitHub without waiting for the usual failure
+count. There is one early wake attempt per idle window, and a Start is sent
+only if GitHub reports a stopped Codespace with no pending operation. If the
+host is still running or the attempt does not restore connectivity, normal
+local recovery and route fallback continue. Healthy tunnels keep their normal
+probe interval. No alarm, periodic wake request, or synthetic activity is
+added. Missing or unusable timing data keeps the existing recovery order.
 
 ## Private Local Exports
 

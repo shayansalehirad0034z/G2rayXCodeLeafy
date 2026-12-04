@@ -10,6 +10,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
+import okhttp3.RequestBody
+import okio.BufferedSink
 import okio.ByteString
 import okio.ByteString.Companion.encodeUtf8
 import retrofit2.Response
@@ -63,13 +65,15 @@ object GitHubNetwork {
         loggingEnabled: Boolean,
         protectSocket: ((Socket) -> Boolean)? = null,
         dnsLookup: ((String) -> List<InetAddress>)? = null
+    ): GitHubCodespacesApiService = createApiService(
+        WorkerNetwork.createHttpClient(loggingEnabled, protectSocket, dnsLookup)
+    )
+
+    internal fun createApiService(
+        httpClient: OkHttpClient,
+        baseUrl: String = API_BASE_URL
     ): GitHubCodespacesApiService {
-        val client: OkHttpClient = WorkerNetwork.createHttpClient(
-            loggingEnabled,
-            protectSocket,
-            dnsLookup
-        )
-            .newBuilder()
+        val client = httpClient.newBuilder()
             // GitHub lifecycle calls are short control-plane requests. Keep a
             // stalled API path from making a user wait for the route deadline.
             .connectTimeout(10, TimeUnit.SECONDS)
@@ -77,17 +81,28 @@ object GitHubNetwork {
             .writeTimeout(15, TimeUnit.SECONDS)
             .callTimeout(20, TimeUnit.SECONDS)
             .addInterceptor { chain ->
-                val request = chain.request().newBuilder()
+                val original = chain.request()
+                val request = original.newBuilder()
                     .header("Accept", ACCEPT)
                     .header("X-GitHub-Api-Version", API_VERSION)
                     .header("User-Agent", USER_AGENT)
-                    .build()
-                chain.proceed(request)
+                if (original.method == "POST") {
+                    val body = checkNotNull(original.body)
+                    // Resolve an uncertain lifecycle mutation with status reads, not HTTP replay.
+                    request.post(object : RequestBody() {
+                        override fun contentType() = body.contentType()
+                        override fun contentLength() = body.contentLength()
+                        override fun isDuplex() = body.isDuplex()
+                        override fun isOneShot() = true
+                        override fun writeTo(sink: BufferedSink) = body.writeTo(sink)
+                    })
+                }
+                chain.proceed(request.build())
             }
             .build()
         val moshi = Moshi.Builder().add(KotlinJsonAdapterFactory()).build()
         return Retrofit.Builder()
-            .baseUrl(API_BASE_URL)
+            .baseUrl(baseUrl)
             .client(client)
             .addConverterFactory(MoshiConverterFactory.create(moshi))
             .build()
@@ -372,7 +387,7 @@ class GitHubCodespaceCoordinator(
                             // the state-changing POST in this operation.
                             startRequested = true
                             uncertainStartFailure = "GitHub start returned HTTP ${startResponse.code()}"
-                            if (startRetryAfter != null) {
+                            if (startRetryAfter != null && retryAfterMs != 0L) {
                                 return failureFrom(startResponse, credential, controlPlaneUnavailable = true)
                             }
                             sleepBeforePoll(POLL_INTERVAL_MS)

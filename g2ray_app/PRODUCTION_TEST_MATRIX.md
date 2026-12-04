@@ -213,6 +213,32 @@ is noninteractive. It asserts screen-off throughout the elapsed interval.
 Do not touch or wake the phone during this test. USB-powered standby is not
 unplugged deep Doze; those are separate acceptance cases.
 
+### Provider idle shutdown (Direct GitHub)
+
+With the matching saved profile and VPN permission, check GitHub's effective
+idle timeout and `last_used_at`. Start the phone test within several minutes of
+their sum while the Codespace is still available. From another terminal, watch
+the read-only API transition through shutdown and back to available. Do not
+SSH, reopen the Codespace IDE, stop it manually, or send a separate wake.
+
+```powershell
+gh api "user/codespaces/$env:CODESPACE_NAME" --jq '{state,idle_timeout_minutes,last_used_at,updated_at}'
+adb shell am instrument -w -r -e class 'com.g2ray.client.vpn.LiveVpnDeviceTest#selectedProfileAutomaticallyWakesAfterProviderIdleShutdown' -e liveVpn true -e liveIdleShutdown true -e expectedCodespace $env:CODESPACE_NAME -e engine auto -e smallProbesOnly true -e idleSeconds 600 -e resumeVpnActivity false com.g2ray.client.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+Require both the provider's natural shutdown and the phone's
+`natural_idle_recovery_verified` result. Record separately the time until GitHub
+allows a start and the time from the phone's Start to verified HTTPS. An
+available Codespace alone is not proof that phone traffic works again.
+
+Separately, with the same host healthy, run the in-process 503 control. It
+sends no real Start and requires one failed wake, retention of the VPN
+interface, and successful HTTPS through normal route recovery:
+
+```powershell
+adb shell am instrument -w -r -e class 'com.g2ray.client.vpn.LiveVpnDeviceTest#selectedProfileFallsBackAfterInjectedIdleWakeFailure' -e liveVpn true -e liveIdleWakeFailure true -e expectedCodespace $env:CODESPACE_NAME -e engine auto -e smallProbesOnly true -e resumeVpnActivity false com.g2ray.client.test/androidx.test.runner.AndroidJUnitRunner
+```
+
 With the VPN stopped, check the real Home ping-all action independently:
 
 ```powershell

@@ -42,6 +42,8 @@ import com.g2ray.client.network.CodespaceWakeCoordinator
 import com.g2ray.client.network.CodespaceWakeOutcome
 import com.g2ray.client.network.CodespaceWakeRequest
 import com.g2ray.client.network.GitHubCodespaceCoordinator
+import com.g2ray.client.network.GitHubCodespaceOutcome
+import com.g2ray.client.network.GitHubCodespaceResponse
 import com.g2ray.client.network.GitHubNetwork
 import com.g2ray.client.network.WakeBackendSelector
 import com.g2ray.client.network.WakeControlBackend
@@ -63,6 +65,7 @@ import java.net.SocketTimeoutException
 import org.minidns.dnsmessage.DnsMessage
 import java.util.Collections
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CompletableDeferred
@@ -401,6 +404,18 @@ class LiveVpnDeviceTest {
     fun selectedProfileCarriesTrafficAndRecoversAfterBackgroundIdle() = runLiveTest()
 
     @Test
+    fun selectedProfileAutomaticallyWakesAfterProviderIdleShutdown() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue("Provider idle shutdown requires -e liveIdleShutdown true",
+            args.getString("liveIdleShutdown") == "true")
+        require(args.getString("smallProbesOnly") == "true" && args.getString("resumeVpnActivity") == "false") {
+            "Use only small probes and do not reopen the app before automatic recovery"
+        }
+        require(!args.getString("expectedCodespace").isNullOrBlank()) { "Supply the expected active Codespace" }
+        runLiveTest(naturalIdleWake = true)
+    }
+
+    @Test
     fun selectedProfileStartsThroughUiAndSurvivesIdle() = runLiveTest(uiStart = true)
 
     @Test
@@ -636,6 +651,73 @@ class LiveVpnDeviceTest {
     }
 
     @Test
+    fun selectedProfileFallsBackAfterInjectedIdleWakeFailure() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue("Wake error injection requires -e liveIdleWakeFailure true", args.getString("liveIdleWakeFailure") == "true")
+        require(args.getString("smallProbesOnly") == "true") { "This control requires small probes only" }
+        val expected = requireNotNull(args.getString("expectedCodespace")) { "Supply the expected active Codespace" }
+        runLiveTest(acceptanceCheck = { _, client ->
+            val service = requireNotNull(SocketProtector.vpnService)
+            val serviceClass = G2RayVpnService::class.java
+            fun field(name: String) = serviceClass.getDeclaredField(name).apply { isAccessible = true }
+            val tun = requireNotNull(field("vpnInterface").get(service))
+            val token = field("activeLifecycleToken").getLong(service)
+            val accountId = requireNotNull(field("activeAccountId").get(service) as? String)
+            val timer = field("codespaceIdleWakeTimer").get(service) as CodespaceIdleWakeTimer
+            val delegate = field("codespaceWakeCoordinator\$delegate")
+            val original = delegate.get(service)
+            val wakeCalls = AtomicInteger()
+            val fixture = CodespaceWakeCoordinator(
+                workerWake = { _, _ -> error("The Direct GitHub control must not call a Worker") },
+                githubWake = { request, _ ->
+                    assertEquals(expected, request.codespaceName)
+                    assertTrue("Expected the idle-priority attempt before local recovery", request.prioritizeIdleWake)
+                    assertEquals(1, wakeCalls.incrementAndGet())
+                    report("event=injected_idle_wake_failure status=503 external_start_sent=false")
+                    GitHubCodespaceOutcome.Failed("Injected wake failure", controlPlaneUnavailable = true, httpCode = 503)
+                }
+            )
+            val schedule = serviceClass.getDeclaredMethod(
+                "scheduleRouteRecovery", String::class.java, java.lang.Long.TYPE, RouteFailureScope::class.java
+            ).apply { isAccessible = true }
+            val startedAt = SystemClock.elapsedRealtime()
+            try {
+                val job = synchronized(service) {
+                    val previousJob = field("routeRecoveryJob").get(service)
+                    // Use a test clock observation, not the host's real idle policy.
+                    timer.clear()
+                    timer.observe(
+                        IdleWakeTarget(token, accountId, expected),
+                        GitHubCodespaceResponse(
+                            name = expected, state = "Available", last_used_at = "2030-01-01T00:00:00Z",
+                            idle_timeout_minutes = 89
+                        ),
+                        wallMs = 1_893_456_000_000L + 89 * 60_000L,
+                        elapsedMs = startedAt
+                    )
+                    delegate.set(service, lazyOf(fixture))
+                    schedule.invoke(service, "Injected route failure for idle wake control", 0L, RouteFailureScope.XrayRoute)
+                    requireNotNull((field("routeRecoveryJob").get(service) as? Job)?.takeIf { it !== previousJob })
+                }
+                withTimeout(50_000L) { job.join() }
+                assertFalse("Recovery job was cancelled", job.isCancelled)
+                assertEquals(1, wakeCalls.get())
+                val recovered = VpnStateRepository.state.value
+                assertEquals(TunnelState.Connected, recovered.tunnelState)
+                assertTrue("Normal recovery did not verify the route", recovered.tunnelVerified)
+                assertTrue("Normal recovery did not retain the VPN interface", tun === field("vpnInterface").get(service))
+                val recoveryMs = SystemClock.elapsedRealtime() - startedAt
+                client.connectionPool.evictAll()
+                assertResponsiveQuorum(probeHttpsQuorum(client, "after_injected_idle_wake_failure"), "after_injected_idle_wake_failure")
+                report("event=idle_wake_failure_fallback_verified wake_attempts=1 tun_retained=true recovered_ms=$recoveryMs")
+            } finally {
+                delegate.set(service, original)
+                timer.clear()
+            }
+        })
+    }
+
+    @Test
     fun selectedProfileRecoversAfterMobileDataOutage() {
         assumeTrue("Physical network changes require -e liveNetworkRecovery true",
             InstrumentationRegistry.getArguments().getString("liveNetworkRecovery") == "true")
@@ -734,6 +816,7 @@ class LiveVpnDeviceTest {
         startupOnly: Boolean = false,
         transferOnly: Boolean = false,
         videoOnly: Boolean = false,
+        naturalIdleWake: Boolean = false,
         acceptanceCheck: (suspend (Context, OkHttpClient) -> Unit)? = null
     ) = runBlocking {
         val args = InstrumentationRegistry.getArguments()
@@ -825,14 +908,22 @@ class LiveVpnDeviceTest {
         var scenario = ActivityScenario.launch(MainActivity::class.java)
         var startRequested = false
         var uiViewModel: G2RayViewModel? = null
+        val watchStartedAt = AtomicLong(Long.MAX_VALUE)
+        val idleWakeAttempts = AtomicInteger()
+        val firstIdleStart = CompletableDeferred<Long>()
         val lifecycleTrace = launch(Dispatchers.Default) {
             VpnStateRepository.state
                 .map { Triple(it.tunnelState, it.tunnelVerified, it.activeVpnEngine) to startupPhase(it.message) }
                 .distinctUntilChanged()
                 .collect { (stateInfo, phase) ->
                     val (state, verified, engine) = stateInfo
+                    val now = SystemClock.elapsedRealtime()
+                    if (naturalIdleWake && now >= watchStartedAt.get() && phase == "direct_start") {
+                        idleWakeAttempts.incrementAndGet()
+                        firstIdleStart.complete(now)
+                    }
                     report("event=tunnel_state state=$state verified=$verified engine=$engine " +
-                        "phase=$phase elapsed_ms=${SystemClock.elapsedRealtime()}")
+                        "phase=$phase elapsed_ms=$now")
                 }
         }
         try {
@@ -950,6 +1041,25 @@ class LiveVpnDeviceTest {
                 }
             }
             val idleStartedAt = SystemClock.elapsedRealtime()
+            if (naturalIdleWake) {
+                watchStartedAt.set(idleStartedAt)
+                report("event=natural_idle_watch wait_seconds=$idleSeconds device_interactive=${power.isInteractive}")
+                // Observe a start and then independently allow time for the route
+                // to come back. Neither the test nor an activity resume wakes it.
+                val wakeStartedAt = withTimeout(idleSeconds * 1_000L) { firstIdleStart.await() }
+                withTimeout(NATURAL_IDLE_RECONNECT_LIMIT_MS) {
+                    VpnStateRepository.state.first { it.tunnelState == TunnelState.Connected && it.tunnelVerified }
+                }
+                val verifiedMs = SystemClock.elapsedRealtime() - wakeStartedAt
+                assertTrue("Recovery left the Android VPN",
+                    connectivity.getNetworkCapabilities(connectivity.activeNetwork)
+                        ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true)
+                client.connectionPool.evictAll()
+                assertResponsiveQuorum(probeHttpsQuorum(client, "after_natural_idle_shutdown"), "after_natural_idle_shutdown")
+                assertEquals("Expected one logical direct Start during the idle shutdown", 1, idleWakeAttempts.get())
+                report("event=natural_idle_recovery_verified start_phases=1 verified_after_start_ms=$verifiedMs")
+                return@runBlocking
+            }
             report("background_idle_seconds=$idleSeconds device_interactive=${power.isInteractive} " +
                 "controlled_screen_off=$screenOff")
             waitForBackgroundIdle(idleSeconds * 1_000L, power.takeIf { screenOff })
@@ -1626,6 +1736,7 @@ class LiveVpnDeviceTest {
         message.startsWith("Worker is unreachable") -> "direct_fallback"
         message.startsWith("Codespace route is settling") -> "route_settling"
         message.startsWith("Checking Codespace route") -> "route_check"
+        message.startsWith("The route failed near the estimated Codespace idle timeout") -> "idle_wake_priority"
         message.startsWith("Checking Codespace state with GitHub") -> "direct_check"
         message.startsWith("Starting Codespace through GitHub") -> "direct_start"
         message.startsWith("Waiting for GitHub") -> "direct_settling"
@@ -1644,6 +1755,7 @@ class LiveVpnDeviceTest {
         const val BOUNDED_DOWNLOAD_BYTES = 8 * 1024 * 1024
         const val BOUNDED_UPLOAD_BYTES = 2 * 1024 * 1024
         const val LOADED_TRANSFER_CHUNKS = 12
+        const val NATURAL_IDLE_RECONNECT_LIMIT_MS = 75_000L
         // A generous regression ceiling, not a promise of instant browsing.
         const val RESPONSIVE_ENDPOINT_LIMIT_MS = 6_000L
     }

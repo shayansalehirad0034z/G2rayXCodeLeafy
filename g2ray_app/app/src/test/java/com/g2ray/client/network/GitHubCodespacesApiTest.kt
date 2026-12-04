@@ -615,6 +615,25 @@ class GitHubCodespacesApiTest {
     }
 
     @Test
+    fun retryNowAfterAnUncertainStartOnlyRepeatsStatusChecks() = runTest {
+        val api = FakeGitHubApi(
+            ArrayDeque(listOf(
+                Response.success(GitHubCodespaceResponse(name = "demo", state = "Shutdown")),
+                Response.success(GitHubCodespaceResponse(name = "demo", state = "Shutdown")),
+                Response.success(GitHubCodespaceResponse(name = "demo", state = "Available"))
+            )),
+            ArrayDeque(listOf(error(503, "Try again", mapOf("Retry-After" to "0"))))
+        )
+        var elapsed = 0L
+        val result = GitHubCodespaceCoordinator(api, nowMs = { elapsed }, sleep = { elapsed += it })
+            .ensureAvailable("demo", "token", prioritizeIdleWake = true)
+
+        assertTrue(result is GitHubCodespaceOutcome.Ready)
+        assertEquals(3, api.getCalls)
+        assertEquals(1, api.startCalls)
+    }
+
+    @Test
     fun uncertainStartServerErrorFailsWithoutRepeatingTheStartPost() = runTest {
         var elapsed = 0L
         val api = FakeGitHubApi(

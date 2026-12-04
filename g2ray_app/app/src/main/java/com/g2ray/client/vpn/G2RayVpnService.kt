@@ -376,11 +376,12 @@ class G2RayVpnService : VpnService() {
         internal fun routeHealthCheckDelayMs(
             routeSuccess: Boolean,
             trafficIsAdvancing: Boolean,
-            routeFailureCount: Int
+            routeFailureCount: Int,
+            idleRouteLoss: Boolean = false
         ): Long {
             return if (
                 !routeSuccess &&
-                !trafficIsAdvancing &&
+                (!trafficIsAdvancing || idleRouteLoss) &&
                 routeFailureCount in 1 until ROUTE_HEALTH_FAILURES_BEFORE_RECOVERY
             ) {
                 ROUTE_HEALTH_CONFIRM_RETRY_MS
@@ -1994,6 +1995,7 @@ class G2RayVpnService : VpnService() {
                                 SystemClock.elapsedRealtime() + ROUTE_HEALTH_CHECK_INTERVAL_MS
                             continue
                         }
+                        var idleRouteLoss = false
                         if (route.success) {
                             routeFailureCount = 0
                             if (codespaceIdleWakeTimer.needsRefresh(SystemClock.elapsedRealtime())) {
@@ -2001,10 +2003,21 @@ class G2RayVpnService : VpnService() {
                             }
                         } else {
                             routeFailureCount++
-                            if (
-                                shouldRecoverImmediatelyForLocalSocksFailure(route.error) ||
+                            val recoverNormally = shouldRecoverImmediatelyForLocalSocksFailure(route.error) ||
                                 routeHealthFailureRequiresRecovery(routeFailureCount, trafficIsAdvancing)
-                            ) {
+                            idleRouteLoss = route.failureScope == RouteFailureScope.XrayRoute &&
+                                codespaceIdleWakeTimer.isNear(SystemClock.elapsedRealtime())
+                            // In this window the provider can corroborate a failed route even
+                            // if local byte counters are still moving. A status read alone
+                            // never restarts a healthy server or changes the tunnel state.
+                            val stoppedNearIdle = !recoverNormally && idleRouteLoss &&
+                                confirmIdleShutdown(networkGeneration)
+                            if (!routeNetworkIsCurrent(networkGeneration)) {
+                                routeFailureCount = 0
+                                nextRouteHealthCheckAt = SystemClock.elapsedRealtime() + ROUTE_HEALTH_CHECK_INTERVAL_MS
+                                continue
+                            }
+                            if (recoverNormally || stoppedNearIdle) {
                                 scheduleRouteRecovery(
                                     route.error ?: "Tunnel route stopped responding",
                                     failureScope = route.failureScope
@@ -2020,7 +2033,8 @@ class G2RayVpnService : VpnService() {
                             routeHealthCheckDelayMs(
                                 routeSuccess = route.success,
                                 trafficIsAdvancing = trafficIsAdvancing,
-                                routeFailureCount = routeFailureCount
+                                routeFailureCount = routeFailureCount,
+                                idleRouteLoss = idleRouteLoss
                             )
                     }
                 } finally {
@@ -2487,6 +2501,27 @@ class G2RayVpnService : VpnService() {
                 }
             }
         }
+    }
+
+    private suspend fun confirmIdleShutdown(networkGeneration: Long): Boolean {
+        val tun = vpnInterface ?: return false
+        val profile = activeProfile ?: return false
+        val wake = activeWakeRecoveryConfig() ?: return false
+        val target = idleWakeTarget(profile, activeLifecycleToken, wake) ?: return false
+        val githubToken = wake.request.githubToken ?: return false
+        val startedAt = SystemClock.elapsedRealtime()
+        if (!codespaceIdleWakeTimer.beginFailureStatusCheck(target, startedAt)) return false
+        val status = githubCoordinator.readIdleStatus(target.codespaceName, githubToken)
+        currentCoroutineContext().ensureActive()
+        val current = routeNetworkIsCurrent(networkGeneration) && isTunnelCurrent(target.lifecycleToken, tun) &&
+            activeWakeRecoveryConfig()?.let { idleWakeTarget(profile, target.lifecycleToken, it) } == target
+        val confirmed = current &&
+            codespaceIdleWakeTimer.confirmsShutdown(target, status, SystemClock.elapsedRealtime())
+        if (BuildConfig.DEBUG && current) {
+            Log.i("G2RayVpnService", "idle_shutdown_confirmed=$confirmed elapsed_ms=" +
+                "${SystemClock.elapsedRealtime() - startedAt}")
+        }
+        return confirmed
     }
 
     private suspend fun requestRecoveryWake(
